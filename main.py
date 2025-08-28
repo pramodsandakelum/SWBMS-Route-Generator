@@ -1,28 +1,28 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List
 import logging
 import datetime
-
-# For routing calculations
-import itertools
 import math
 
 # -------------------
 # Logging
 # -------------------
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 # -------------------
 # FastAPI App
 # -------------------
 app = FastAPI(title="SWBMS Route API")
 
-# Allow your React frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # replace "*" with your frontend URL in production
+    allow_origins=[
+        "http://localhost:3000",   # dev
+        "https://your-frontend-domain.com"  # prod
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -42,22 +42,13 @@ class RouteRequest(BaseModel):
     bins: List[BinData]
 
 class RouteResponse(BaseModel):
-    route: List[dict]  # List of bins in order
+    route: List[dict]
     total_distance_km: float
 
 # -------------------
-# Keep-alive endpoint
-# -------------------
-@app.get("/keep_alive")
-async def keep_alive():
-    logging.info(f"Keep-alive ping at {datetime.datetime.now()}")
-    return {"status": "alive", "message": "SWBMS Route API is awake!"}
-
-# -------------------
-# Helper functions
+# Helpers
 # -------------------
 def haversine_distance(lat1, lon1, lat2, lon2):
-    # Earth radius in km
     R = 6371.0
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     delta_phi = math.radians(lat2 - lat1)
@@ -67,20 +58,17 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     return R * c
 
 def nearest_neighbor_route(start, bins):
-    """
-    Simple nearest-neighbor heuristic route:
-    Always go to the nearest unvisited bin next.
-    """
     unvisited = bins.copy()
     route = []
     current = {"latitude": start[0], "longitude": start[1]}
     total_distance = 0
 
     while unvisited:
-        # Find nearest bin
         nearest = min(
             unvisited,
-            key=lambda b: haversine_distance(current["latitude"], current["longitude"], b.latitude, b.longitude)
+            key=lambda b: haversine_distance(
+                current["latitude"], current["longitude"], b.latitude, b.longitude
+            )
         )
         distance = haversine_distance(current["latitude"], current["longitude"], nearest.latitude, nearest.longitude)
         total_distance += distance
@@ -89,7 +77,7 @@ def nearest_neighbor_route(start, bins):
             "latitude": nearest.latitude,
             "longitude": nearest.longitude,
             "fullness": nearest.fullness,
-            "distance_from_prev_km": round(distance, 2)
+            "distance_from_prev_km": round(distance, 2),
         })
         current = nearest
         unvisited.remove(nearest)
@@ -97,14 +85,29 @@ def nearest_neighbor_route(start, bins):
     return route, round(total_distance, 2)
 
 # -------------------
-# Route endpoint
+# Route endpoint with debug logging
 # -------------------
 @app.post("/generate_route", response_model=RouteResponse)
 async def generate_route(request: RouteRequest):
-    logging.info(f"Route generation request received at {datetime.datetime.now()} with {len(request.bins)} bins")
-    
-    # Only include bins with fullness >=50% (customizable)
-    bins_to_visit = [b for b in request.bins if b.fullness >= 50]
-    route, total_distance = nearest_neighbor_route(request.truck_start, bins_to_visit)
+    try:
+        logging.info(f"=== New Route Request at {datetime.datetime.now()} ===")
+        logging.info(f"Truck start: {request.truck_start}")
+        logging.info(f"Bins received: {len(request.bins)}")
+        for b in request.bins:
+            logging.info(f"Bin {b.id}: lat={b.latitude}, lon={b.longitude}, fullness={b.fullness}")
 
-    return {"route": route, "total_distance_km": total_distance}
+        bins_to_visit = [b for b in request.bins if b.fullness >= 50]
+        logging.info(f"Bins to visit (>=50%): {len(bins_to_visit)}")
+
+        if not bins_to_visit:
+            logging.warning("No bins above threshold, returning empty route")
+            return {"route": [], "total_distance_km": 0}
+
+        route, total_distance = nearest_neighbor_route(request.truck_start, bins_to_visit)
+        logging.info(f"Route generated with {len(route)} stops, total distance={total_distance} km")
+
+        return {"route": route, "total_distance_km": total_distance}
+
+    except Exception as e:
+        logging.error("Route generation failed", exc_info=True)
+        return JSONResponse(status_code=500, content={"error": str(e)})
